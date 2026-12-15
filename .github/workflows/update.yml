@@ -1,0 +1,41 @@
+name: Add new videos from Drive
+on:
+  schedule:
+    - cron: '23 1,5,9,13,17,21 * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+  pages: write
+concurrency:
+  group: update
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      DRIVE_FOLDER: ${{ secrets.DRIVE_FOLDER }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Look for new videos
+        id: look
+        run: python3 update.py --check
+      - name: Prepare new videos
+        if: steps.look.outputs.new != '0'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg python3-numpy
+          /usr/bin/python3 update.py
+      - name: Publish
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # GitHub switches off daily checks after 60 quiet days, so leave a sign of life
+          if [ $(( $(date +%s) - $(git log -1 --format=%ct) )) -gt 3000000 ]; then date -u +%F > last-check.txt; fi
+          git add -A -- . ':!problems.txt'
+          if git diff --cached --quiet; then echo "Nothing new"; else
+            git commit -q -m "Update videos from Drive"
+            git push -q
+            gh api -X POST "repos/$GITHUB_REPOSITORY/pages/builds" --jq .status
+          fi
+          if [ -f problems.txt ]; then cat problems.txt; exit 1; fi
