@@ -45,9 +45,8 @@ def drive_videos(root):
         for i, kind, name in listing(folder):
             if kind == 'folder': walk(i, cat)
             elif kind == 'video' or Path(name).suffix.lower() in VIDEO: found.append((i, cat, name))
-    for i, _, name in tops:
-        if category(name): walk(i, category(name))
-        else: print(f'::warning::The folder "{name}" does not match a website category, so it was skipped.')
+    for i, _, name in tops: walk(i, category(name))     # no match gives None, and main() reports those videos
+    found += [(i, None, name) for i, kind, name in listing(root) if kind == 'video']
     return found
 
 
@@ -99,12 +98,13 @@ def best_moment(p, length):
 
 def make(src, n, out):
     v, length = probe(src)
+    side = 1080 if length < 480 else 720     # very long films only fit as 720p
     up, down = map(int, v['avg_frame_rate'].split('/'))
     f = []
     if v.get('color_transfer') in ('arib-std-b67', 'smpte2084'):   # phone HDR to normal colour
         f += ['zscale=t=linear:npl=203', 'format=gbrpf32le', 'zscale=p=bt709', 'tonemap=hable:desat=0', 'zscale=t=bt709:m=bt709:r=tv']
     # never larger than 1080 on the short side, never enlarged, always even
-    f += ["scale='if(gt(iw,ih),-2,min(1080,trunc(iw/2)*2))':'if(gt(iw,ih),min(1080,trunc(ih/2)*2),-2)':flags=lanczos+accurate_rnd"]
+    f += ["scale='if(gt(iw,ih),-2,min(%d,trunc(iw/2)*2))':'if(gt(iw,ih),min(%d,trunc(ih/2)*2),-2)':flags=lanczos+accurate_rnd" % (side, side)]
     if down and up / down > 31: f += ['fps=30']
     f = ','.join(f + ['setsar=1', 'format=yuv420p'])
     film = out / f'{n}.mp4'
@@ -113,7 +113,7 @@ def make(src, n, out):
     ff(*common, '-crf', 18, *tail)
     if film.stat().st_size > FILE_LIMIT:
         rate = int(FILE_LIMIT * .97 * 8 / length - 192000)
-        if rate < 1500000: raise RuntimeError('This film is too long for the website. Keep it under about 8 minutes.')
+        if rate < 450000: raise RuntimeError('This film is too long for the website. Keep it under about 19 minutes.')
         log, video = out / 'pass', common[:2] + ['-map', '0:v:0'] + common[6:]
         ff(*video, '-b:v', rate, '-maxrate', rate * 3, '-bufsize', rate * 6, '-passlogfile', log, '-pass', 1, '-an', '-f', 'null', os.devnull)
         ff(*common, '-b:v', rate, '-maxrate', rate * 3, '-bufsize', rate * 6, '-passlogfile', log, '-pass', 2, *tail)
@@ -137,16 +137,18 @@ def main():
     changed = False
     for i, cat, name in drive:             # renamed or moved in Drive: follow it
         v = mine.get(key(i))
-        if v and (v['t'], v['by'], v['cat']) != (*names(name), cat): v['t'], v['by'] = names(name); v['cat'] = cat; changed = True
+        if v and cat and (v['t'], v['by'], v['cat']) != (*names(name), cat): v['t'], v['by'] = names(name); v['cat'] = cat; changed = True
     fresh = [d for d in drive if key(d[0]) not in known and key(d[0]) not in mine]
     print(f'{len(drive)} videos in Drive, {len(fresh)} new')
     if '--check' in sys.argv:
         with open(os.environ.get('GITHUB_OUTPUT', os.devnull), 'a') as f: f.write(f'new={len(fresh)}\n')
     else:
-        problems = []
-        for i, cat, name in fresh[:PER_RUN]:
+        problems, added = [], 0
+        for i, cat, name in sorted(fresh, key=lambda d: not d[1]):
+            if added == PER_RUN: print('The rest will be added in the next check'); break
             n = max([FIRST - 1, data.get('last', 0)] + [v['n'] for v in data['videos']]) + 1
             try:
+                if not cat: raise RuntimeError('It is not inside one of the 8 category folders, so move it into one.')
                 with tempfile.TemporaryDirectory() as t:
                     t = Path(t); src = t / 'source'; out = t / 'out'; out.mkdir()
                     download(i, src); info = make(src, n, out)
@@ -155,12 +157,17 @@ def main():
                     for x in out.iterdir(): shutil.move(str(x), HERE / x.name)
                 title, client = names(name)
                 data['videos'].insert(0, dict(n=n, cat=cat, t=title, by=client, **info, key=key(i), added=str(datetime.date.today())))
-                data['last'] = n; changed = True
+                data['last'] = n; changed = True; added += 1
                 print(f'Added {n}: {title} ({cat}, {info["s"]} s)')
             except Exception as e:
                 problems.append(f'{name}: {e}'); print(f'::error::{name}: {e}')
-        if len(fresh) > PER_RUN: print(f'{len(fresh) - PER_RUN} more will be added in the next check')
-        (HERE / 'problems.txt').write_text('\n'.join(problems)) if problems else (HERE / 'problems.txt').unlink(missing_ok=True)
+        # every problem is tried again at each check, but only emailed once
+        told = data.get('problems', [])
+        if problems != told: data['problems'] = problems; changed = True
+        news = [p for p in problems if p not in told]
+        (HERE / 'problems.txt').write_text('\n'.join(news), 'utf8') if news else (HERE / 'problems.txt').unlink(missing_ok=True)
+        done = known | {v['key'] for v in data['videos']}
+        print(f'{sum(key(d[0]) in done for d in drive)} of {len(drive)} Drive videos are on the website')
     if changed: (HERE / 'new.json').write_text(json.dumps(data, ensure_ascii=False, indent=1) + '\n', 'utf8')
 
 
